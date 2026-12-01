@@ -22,31 +22,88 @@ jobs:
     timeout-minutes: 5
     env:
       COMPOSIO_API_KEY: ${{ secrets.COMPOSIO_API_KEY }}
+      COMPOSIO_REQUIRED_ACCOUNT_ID: ${{ vars.COMPOSIO_REQUIRED_ACCOUNT_ID }}
     steps:
       - name: Verify API key via Composio v3 connected accounts
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${COMPOSIO_API_KEY:-}" ]; then
-            echo "::error::COMPOSIO_API_KEY secret is not set."
-            exit 1
-          fi
-          code=$(curl --silent --show-error --output /tmp/composio.json --write-out "%{http_code}" \
-            --header "X-API-Key: ${COMPOSIO_API_KEY}" \
-            "https://backend.composio.dev/api/v3/connected_accounts?statuses=ACTIVE&limit=1")
-          echo "Composio connected_accounts HTTP status: $code"
-          case "$code" in
-            2*) echo "Composio authentication succeeded." ;;
-            401|403)
-              echo "::error::Composio credential is invalid, expired, or unauthorized (HTTP $code)."
-              exit 1
-              ;;
-            *)
-              echo "::error::Composio health probe returned unexpected HTTP $code."
-              head -c 500 /tmp/composio.json || true
-              exit 1
-              ;;
-          esac
+          python3 - <<'PY_COMPOSIO_HEALTH'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from http.client import HTTPException
+
+          def fail(message):
+              print("::error::" + message)
+              raise SystemExit(1)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          key = os.environ.get("COMPOSIO_API_KEY", "")
+          if not key.strip():
+              fail("COMPOSIO_API_KEY secret is not set.")
+          required = os.environ.get("COMPOSIO_REQUIRED_ACCOUNT_ID", "")
+          if required and not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", required):
+              fail("The required connected-account ID setting is invalid.")
+
+          query = {"statuses": "ACTIVE", "limit": "1"}
+          if required:
+              query["connected_account_ids"] = required
+          endpoint = "https://backend.composio.dev/api/v3/connected_accounts"
+          request = urllib.request.Request(
+              endpoint + "?" + urllib.parse.urlencode(query),
+              headers={"X-API-Key": key, "Accept": "application/json"},
+              method="GET",
+          )
+
+          def http_failure(status):
+              # Only an integer HTTP status may leave the response handling path.
+              if status in (401, 403):
+                  fail(f"Composio credential is invalid, expired, or unauthorized (HTTP {status}).")
+              fail(f"Composio health probe returned unexpected HTTP {status:d}.")
+
+          limit = 1024 * 1024
+          try:
+              with urllib.request.build_opener(NoRedirect()).open(request, timeout=15) as response:
+                  if response.status != 200:
+                      http_failure(response.status)
+                  body = response.read(limit + 1)
+          except urllib.error.HTTPError as error:
+              error.close()
+              http_failure(error.code)
+          except (OSError, ValueError, HTTPException):
+              fail("Composio health probe transport failed; details redacted.")
+
+          try:
+              if len(body) > limit:
+                  raise ValueError()
+              payload = json.loads(body)
+              items = payload.get("items") if isinstance(payload, dict) else None
+              if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                  raise ValueError()
+          except (ValueError, RecursionError):
+              fail("Composio HTTP 200 response could not be validated; body redacted.")
+
+          if not items:
+              fail("Composio authenticated (HTTP 200) but returned no matching active connected accounts.")
+          active = [item for item in items
+                    if item.get("status") == "ACTIVE" and item.get("is_disabled") is not True
+                    and isinstance(item.get("id"), str) and item["id"]]
+          if required:
+              if not any(item["id"] == required for item in active):
+                  fail("Composio authenticated (HTTP 200) but the required connected account was not active.")
+              print("Composio authenticated (HTTP 200); the required connected account is active.")
+          else:
+              if not active:
+                  fail("Composio authenticated (HTTP 200) but no active connected account could be verified.")
+              print("Composio authenticated (HTTP 200); at least one connected account is active. No required account configured.")
+          PY_COMPOSIO_HEALTH
 
       - name: Summary
         if: always()
